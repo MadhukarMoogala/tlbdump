@@ -2,7 +2,7 @@
 
 A tiny Windows CLI that dumps the contents of a COM type library — every
 interface, dispinterface, coclass, enum and record, with full method/property
-signatures — to Markdown or JSON.
+signatures — to JSON.
 
 Built as a scriptable, non-GUI alternative to `oleview.exe`, which has a
 couple of long-standing rough edges when you just want to grep an interface's
@@ -27,14 +27,17 @@ attach to a support ticket.
 
 ```powershell
 # Inspect a single .tlb, or a DLL/OCX with an embedded typelib resource
-tlbdump inspect "C:\Program Files\Common Files\Autodesk Shared\Civil Engineering 139\AeccXLand.tlb" --format md --out AeccXLand.md
+tlbdump inspect "C:\Program Files\Common Files\Autodesk Shared\Civil Engineering 139\AeccXLand.tlb" --out AeccXLand.json
 
 # Recursively scan a whole install directory for anything containing a typelib
-tlbdump scan "C:\Program Files\Autodesk\AutoCAD 2027\C3D" --format json --out civil3d-typelibs.json
+tlbdump scan "C:\Program Files\Autodesk\AutoCAD 2027\C3D" --out civil3d-typelibs.json
 ```
 
-`--format` accepts `md` (default, human-readable) or `json` (structured,
-diffable, greppable with `jq`).
+Output is always JSON (structured, diffable, greppable with `jq`). Omit
+`--out` to print to stdout instead of writing a file. A live progress line
+(`libname : n/total types`) is printed to stderr unless `--quiet` is passed
+-- useful for large typelibs (Civil 3D's `AeccXLand.tlb` has several hundred
+types) so a long-running dump doesn't look hung.
 
 ## Example
 
@@ -42,8 +45,8 @@ Confirming a COM interface's exact member list (e.g. verifying a support
 case claim that a property doesn't exist on an interface):
 
 ```powershell
-tlbdump inspect AeccXLand.tlb --out out.md
-Select-String -Path out.md -Pattern '^## IAeccLabel `' -Context 0,80
+tlbdump inspect AeccXLand.tlb --out out.json
+(Get-Content out.json | ConvertFrom-Json).types | Where-Object { $_.name -eq 'IAeccLabel' } | Select-Object -ExpandProperty members
 ```
 
 ## Build
@@ -64,7 +67,7 @@ cargo build --release
 3. For each type, walks `GetFuncDesc`/`GetVarDesc` to list every method,
    property getter/setter, and constant, resolving parameter/return types
    (including user-defined types and enums) via `ITypeInfo::GetRefTypeInfo`.
-4. Renders the collected data as Markdown or JSON.
+4. Renders the collected data as JSON.
 
 ## License
 
