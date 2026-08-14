@@ -29,6 +29,11 @@ attach to a support ticket.
 # Inspect a single .tlb, or a DLL/OCX with an embedded typelib resource
 tlbdump inspect "C:\Program Files\Common Files\Autodesk Shared\Civil Engineering 139\AeccXLand.tlb" --out AeccXLand.json
 
+# Only emit types an AutoLISP/VBA caller can actually reach (dispinterfaces
+# and dual interfaces) -- drops plain vtable-only interfaces that LISP can
+# never call
+tlbdump inspect AeccXLand.tlb --lisp-only --out AeccXLand-lisp.json
+
 # Recursively scan a whole install directory for anything containing a typelib
 tlbdump scan "C:\Program Files\Autodesk\AutoCAD 2027\C3D" --out civil3d-typelibs.json
 ```
@@ -39,14 +44,40 @@ Output is always JSON (structured, diffable, greppable with `jq`). Omit
 -- useful for large typelibs (Civil 3D's `AeccXLand.tlb` has several hundred
 types) so a long-running dump doesn't look hung.
 
+## Reading the output: .NET vs. LISP
+
+A raw member-signature dump is exactly what a .NET developer wants -- it's
+what `TlbImp`-generated interop metadata looks like, just as JSON. But it's
+not directly useful to an AutoLISP developer, who never sees a vtable or a
+C-style signature; they call things through `vlax-get-property` /
+`vlax-put-property` / `vlax-invoke`, which only work against **IDispatch**.
+So each type and member carries extra fields aimed at that audience:
+
+- `types[].lisp_accessible` -- `true` only for **dispinterfaces** and
+  **dual** interfaces (custom vtable *plus* IDispatch). A plain
+  vtable-only ("custom") interface has no IDispatch at all and is
+  completely invisible to AutoLISP/VBA/VBScript -- only .NET or C++ calling
+  the vtable directly can use it. Use `--lisp-only` to drop everything else.
+- `members[].kind` -- `method` / `get` / `put` / `putref` / `const` / `field`.
+- `members[].signature` -- the full C-style signature, for cross-checking
+  against a TlbImp interop assembly.
+- `members[].lisp_example` -- a ready-to-paste AutoLISP call, e.g.
+  `(vlax-get-property obj 'Flipped)`, `(vlax-put-property obj 'Flipped value)`,
+  or `(vlax-invoke obj 'Move frompoint topoint)`. Present only when the
+  owning type is `lisp_accessible`.
+
 ## Example
 
-Confirming a COM interface's exact member list (e.g. verifying a support
-case claim that a property doesn't exist on an interface):
+Confirming a COM interface's exact member list, in a form both a .NET dev
+and a LISP dev can act on directly (e.g. verifying a support case claim that
+a property doesn't exist on an interface):
 
 ```powershell
 tlbdump inspect AeccXLand.tlb --out out.json
-(Get-Content out.json | ConvertFrom-Json).types | Where-Object { $_.name -eq 'IAeccLabel' } | Select-Object -ExpandProperty members
+(Get-Content out.json | ConvertFrom-Json).types |
+    Where-Object { $_.name -eq 'IAeccLabel' } |
+    Select-Object -ExpandProperty members |
+    Select-Object kind, name, lisp_example
 ```
 
 ## Build

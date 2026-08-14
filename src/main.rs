@@ -46,6 +46,11 @@ enum Commands {
         /// Suppress the "N/total types processed" progress line on stderr
         #[arg(long, default_value_t = false)]
         quiet: bool,
+        /// Only emit types callable from AutoLISP/VBA (dispinterfaces and
+        /// dual interfaces) -- drops plain vtable-only interfaces that
+        /// LISP can never reach.
+        #[arg(long, default_value_t = false)]
+        lisp_only: bool,
     },
     /// Recursively scan a directory for files containing type libraries
     Scan {
@@ -54,6 +59,8 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         quiet: bool,
+        #[arg(long, default_value_t = false)]
+        lisp_only: bool,
     },
 }
 
@@ -70,7 +77,27 @@ struct TypeReport {
     name: String,
     kind: String,
     guid: String,
-    members: Vec<String>,
+    /// True if a LISP/VBA/VBScript caller can reach this type at all, i.e.
+    /// it's a dispinterface or a "dual" interface (exposes IDispatch as well
+    /// as a vtable). Plain vtable-only ("custom") interfaces are invisible
+    /// to vlax-get-property/vlax-put-property/vlax-invoke -- only .NET (or
+    /// C++ using the vtable directly) can call them.
+    lisp_accessible: bool,
+    members: Vec<MemberReport>,
+}
+
+#[derive(Serialize)]
+struct MemberReport {
+    /// "method" | "get" | "put" | "putref" | "const" | "field"
+    kind: String,
+    name: String,
+    /// Full C-style signature -- useful for .NET devs cross-checking a
+    /// TlbImp-generated interop assembly.
+    signature: String,
+    /// Ready-to-paste AutoLISP call using vlax-invoke / vlax-get-property /
+    /// vlax-put-property, e.g. (vlax-invoke obj 'Move fromPt toPt). Only
+    /// populated for members of a lisp_accessible type.
+    lisp_example: Option<String>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -220,8 +247,14 @@ fn get_lib_documentation(lib: &ITypeLib) -> Result<(String, String)> {
     }
 }
 
-unsafe fn dump_func(info: &ITypeInfo, fd: &FUNCDESC, cache: &mut RefCache) -> String {
+unsafe fn dump_func(info: &ITypeInfo, fd: &FUNCDESC, cache: &mut RefCache, lisp_accessible: bool) -> MemberReport {
     let (name, _, _, _) = get_documentation(info, fd.memid, cache).unwrap_or_default();
+    let kind_str = match fd.invkind.0 {
+        2 => "get",
+        4 => "put",
+        8 => "putref",
+        _ => "method",
+    };
     let prefix = invkind_prefix(fd.invkind);
 
     // Parameter names (index 0 is the function itself per GetNames contract)
@@ -249,18 +282,44 @@ unsafe fn dump_func(info: &ITypeInfo, fd: &FUNCDESC, cache: &mut RefCache) -> St
         .collect();
 
     let ret_ty = type_desc_to_string(info, &fd.elemdescFunc.tdesc, cache);
-    format!("{ret_ty} {prefix}{name}({})", params.join(", "))
+    let signature = format!("{ret_ty} {prefix}{name}({})", params.join(", "));
+
+    let lisp_example = if lisp_accessible {
+        let lisp_args: String = param_names
+            .iter()
+            .map(|p| format!(" {}", p.to_lowercase()))
+            .collect();
+        Some(match kind_str {
+            "get" => format!("(vlax-get-property obj '{name})"),
+            "put" | "putref" => format!(
+                "(vlax-put-property obj '{name} {})",
+                param_names.first().map(|p| p.to_lowercase()).unwrap_or_else(|| "value".into())
+            ),
+            _ => format!("(vlax-invoke obj '{name}{lisp_args})"),
+        })
+    } else {
+        None
+    };
+
+    MemberReport { kind: kind_str.to_string(), name, signature, lisp_example }
 }
 
-unsafe fn dump_var(info: &ITypeInfo, vd: &VARDESC, cache: &mut RefCache) -> String {
+unsafe fn dump_var(info: &ITypeInfo, vd: &VARDESC, cache: &mut RefCache, lisp_accessible: bool) -> MemberReport {
     let (name, _, _, _) = get_documentation(info, vd.memid, cache).unwrap_or_default();
     let ty = type_desc_to_string(info, &vd.elemdescVar.tdesc, cache);
-    if vd.varkind == VARKIND(2) {
-        // VAR_CONST: value is in vd.Anonymous.lpvarValue, skip decoding for brevity
+    let is_const = vd.varkind == VARKIND(2);
+    let kind_str = if is_const { "const" } else { "field" };
+    let signature = if is_const {
         format!("const {ty} {name}")
     } else {
         format!("{ty} {name}")
-    }
+    };
+    let lisp_example = if lisp_accessible && !is_const {
+        Some(format!("(vlax-get-property obj '{name})"))
+    } else {
+        None
+    };
+    MemberReport { kind: kind_str.to_string(), name, signature, lisp_example }
 }
 
 unsafe fn dump_type(lib: &ITypeLib, index: u32) -> Result<TypeReport> {
@@ -272,18 +331,25 @@ unsafe fn dump_type(lib: &ITypeLib, index: u32) -> Result<TypeReport> {
     let kind = typekind_name(attr.typekind);
     let guid = format!("{:?}", attr.guid);
 
+    // TYPEFLAG_FDUAL = 0x0100. Dispinterfaces (kind == 4) are always callable
+    // via IDispatch::Invoke; "dual" interfaces (custom vtable + IDispatch,
+    // flag set) are also callable. A plain vtable-only "custom" interface
+    // has neither and is invisible to AutoLISP/VBA -- .NET/C++ only.
+    const TYPEFLAG_FDUAL: u16 = 0x0100;
+    let lisp_accessible = attr.typekind.0 == 4 || (attr.wTypeFlags & TYPEFLAG_FDUAL) != 0;
+
     let mut members = Vec::new();
 
     for i in 0..attr.cFuncs {
         if let Ok(fd_ptr) = info.GetFuncDesc(i as u32) {
-            members.push(dump_func(&info, &*fd_ptr, &mut cache));
+            members.push(dump_func(&info, &*fd_ptr, &mut cache, lisp_accessible));
             info.ReleaseFuncDesc(fd_ptr);
         }
     }
 
     for i in 0..attr.cVars {
         if let Ok(vd_ptr) = info.GetVarDesc(i as u32) {
-            members.push(dump_var(&info, &*vd_ptr, &mut cache));
+            members.push(dump_var(&info, &*vd_ptr, &mut cache, lisp_accessible));
             info.ReleaseVarDesc(vd_ptr);
         }
     }
@@ -294,6 +360,7 @@ unsafe fn dump_type(lib: &ITypeLib, index: u32) -> Result<TypeReport> {
         name,
         kind: kind.to_string(),
         guid,
+        lisp_accessible,
         members,
     })
 }
@@ -349,12 +416,15 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Inspect { path, out, quiet } => {
-            let report = dump_lib(&path, quiet)?;
+        Commands::Inspect { path, out, quiet, lisp_only } => {
+            let mut report = dump_lib(&path, quiet)?;
+            if lisp_only {
+                report.types.retain(|t| t.lisp_accessible);
+            }
             let text = serde_json::to_string_pretty(&report)?;
             write_output(&text, &out)?;
         }
-        Commands::Scan { dir, out, quiet } => {
+        Commands::Scan { dir, out, quiet, lisp_only } => {
             let exts = ["tlb", "dll", "ocx", "olb"];
             let mut reports = Vec::new();
 
@@ -372,7 +442,10 @@ fn main() -> Result<()> {
                 if !exts.contains(&ext.as_str()) {
                     continue;
                 }
-                if let Ok(r) = dump_lib(p, quiet) {
+                if let Ok(mut r) = dump_lib(p, quiet) {
+                    if lisp_only {
+                        r.types.retain(|t| t.lisp_accessible);
+                    }
                     if !r.types.is_empty() {
                         if !quiet {
                             eprintln!("[ok]   {} ({} types)", p.display(), r.types.len());
