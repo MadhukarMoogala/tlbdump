@@ -284,7 +284,23 @@ unsafe fn dump_func(info: &ITypeInfo, fd: &FUNCDESC, cache: &mut RefCache, lisp_
     let ret_ty = type_desc_to_string(info, &fd.elemdescFunc.tdesc, cache);
     let signature = format!("{ret_ty} {prefix}{name}({})", params.join(", "));
 
-    let lisp_example = if lisp_accessible {
+    // QueryInterface/AddRef/Release come from IUnknown; GetTypeInfoCount/
+    // GetTypeInfo/GetIDsOfNames/Invoke come from IDispatch. Every COM
+    // interface inherits these, but AutoLISP never calls them directly --
+    // vlax-invoke/vlax-get-property/vlax-put-property already go through
+    // IDispatch::Invoke under the hood. Don't suggest calling them from LISP.
+    const COM_BOILERPLATE: [&str; 7] = [
+        "QueryInterface",
+        "AddRef",
+        "Release",
+        "GetTypeInfoCount",
+        "GetTypeInfo",
+        "GetIDsOfNames",
+        "Invoke",
+    ];
+    let is_boilerplate = COM_BOILERPLATE.contains(&name.as_str());
+
+    let lisp_example = if lisp_accessible && !is_boilerplate {
         let lisp_args: String = param_names
             .iter()
             .map(|p| format!(" {}", p.to_lowercase()))
