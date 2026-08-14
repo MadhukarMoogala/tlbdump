@@ -1,0 +1,71 @@
+# tlbdump
+
+A tiny Windows CLI that dumps the contents of a COM type library — every
+interface, dispinterface, coclass, enum and record, with full method/property
+signatures — to Markdown or JSON.
+
+Built as a scriptable, non-GUI alternative to `oleview.exe`, which has a
+couple of long-standing rough edges when you just want to grep an interface's
+members:
+
+- `oleview.exe "<path with spaces>.tlb"` on the command line fails with
+  `MK_E_SYNTAX` — its CLI arg parser treats the path as an OLE moniker and
+  chokes on spaces.
+- Retrying (e.g. via drag-and-drop or a different invocation) can instead hit
+  `TYPE_E_CANTLOADLIBRARY` from its legacy loader on some otherwise-valid
+  modern typelibs.
+- Either way, it's a modal GUI you have to click through — you can't grep it,
+  diff two versions of a typelib, or hand a customer a text file.
+
+`tlbdump` calls `LoadTypeLibEx` / `ITypeLib` / `ITypeInfo` directly, works on
+`.tlb` files and on DLLs/OCXs with an **embedded** typelib resource (COM
+servers commonly ship their typelib as a resource inside the DLL itself,
+with no standalone `.tlb`), and prints plain text you can search, diff, or
+attach to a support ticket.
+
+## Usage
+
+```powershell
+# Inspect a single .tlb, or a DLL/OCX with an embedded typelib resource
+tlbdump inspect "C:\Program Files\Common Files\Autodesk Shared\Civil Engineering 139\AeccXLand.tlb" --format md --out AeccXLand.md
+
+# Recursively scan a whole install directory for anything containing a typelib
+tlbdump scan "C:\Program Files\Autodesk\AutoCAD 2027\C3D" --format json --out civil3d-typelibs.json
+```
+
+`--format` accepts `md` (default, human-readable) or `json` (structured,
+diffable, greppable with `jq`).
+
+## Example
+
+Confirming a COM interface's exact member list (e.g. verifying a support
+case claim that a property doesn't exist on an interface):
+
+```powershell
+tlbdump inspect AeccXLand.tlb --out out.md
+Select-String -Path out.md -Pattern '^## IAeccLabel `' -Context 0,80
+```
+
+## Build
+
+Requires the Rust toolchain (stable) on Windows.
+
+```powershell
+cargo build --release
+# binary at target\release\tlbdump.exe
+```
+
+## How it works
+
+1. `LoadTypeLibEx(path, REGKIND_NONE)` loads the typelib without touching the
+   registry (works for unregistered/standalone `.tlb` files and DLLs alike).
+2. Walks `ITypeLib::GetTypeInfoCount` / `GetTypeInfo` for every top-level type
+   (interface, dispinterface, coclass, enum, record, union, module, alias).
+3. For each type, walks `GetFuncDesc`/`GetVarDesc` to list every method,
+   property getter/setter, and constant, resolving parameter/return types
+   (including user-defined types and enums) via `ITypeInfo::GetRefTypeInfo`.
+4. Renders the collected data as Markdown or JSON.
+
+## License
+
+MIT
